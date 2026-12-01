@@ -14,13 +14,6 @@ import {Time} from "@openzeppelin/contracts/utils/types/Time.sol";
  * @dev Fixed-supply ERC20 used for voting power by the DAO
  */
 contract GovernanceToken is ERC20, ERC20Permit, ERC20Votes {
-    mapping(address => bool) public hasDelegated;
-    mapping(address => address) public delegatesTo;
-    mapping(address => uint256) public delegatedVotes;
-
-    event VotingPowerDelegated(address indexed delegator, address indexed delegate, uint256 amount);
-    event VotingPowerUndelegated(address indexed delegator, address indexed delegate, uint256 amount);
-
     /**
      * @dev Deploys the token and mints the whole fixed supply to the deployer
      * @param name Token name, also used as the EIP-712 domain name
@@ -29,57 +22,6 @@ contract GovernanceToken is ERC20, ERC20Permit, ERC20Votes {
      */
     constructor(string memory name, string memory symbol, uint256 initialSupply) ERC20(name, symbol) ERC20Permit(name) {
         _mint(msg.sender, initialSupply);
-    }
-
-    /**
-     * @dev Delegate voting power to another address
-     * @param delegate Address to check voting power for
-     * @param amount Amount of tokens to delegate
-     */
-    function delegateVotingPower(address delegate, uint256 amount) external {
-        require(delegate != address(0), "Cannot delegate to zero address");
-        require(delegate != msg.sender, "Cannot delegate to self");
-        require(amount > 0, "Amount must be greater than zero.");
-        require(balanceOf(msg.sender) > amount, "Insufficient balance.");
-
-        _transfer(msg.sender, delegate, amount);
-
-        delegatesTo[msg.sender] = delegate;
-        delegatedVotes[delegate] += amount;
-        hasDelegated[msg.sender] = true;
-
-        emit VotingPowerDelegated(msg.sender, delegate, amount);
-    }
-
-    /**
-     * @dev Unelegate voting power from another address
-     * @param amount Amount of tokens to undelegate
-     */
-    function undelegateVotingPower(uint256 amount) external {
-        require(hasDelegated[msg.sender], "No delegation found.");
-        require(amount > 0, "Amount must be greater than zero.");
-        require(delegatedVotes[delegatesTo[msg.sender]] >= amount, "Insufficient delegated amount.");
-
-        address delegate = delegatesTo[msg.sender];
-        _transfer(delegate, msg.sender, amount);
-
-        delegatedVotes[delegate] -= amount;
-
-        if (delegatedVotes[delegate] == 0) {
-            hasDelegated[msg.sender] = false;
-            delete delegatesTo[msg.sender];
-        }
-
-        emit VotingPowerUndelegated(msg.sender, delegate, amount);
-    }
-
-    /**
-     * @dev Get the voting power of an address (including delegated votes)
-     * @param account Address to check voting power for
-     * @return Total voting power
-     */
-    function getVotingPower(address account) external view returns (uint256) {
-        return balanceOf(account);
     }
 
     /**
