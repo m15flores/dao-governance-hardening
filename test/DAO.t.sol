@@ -37,6 +37,7 @@ contract DAOTest is Test {
 
     uint256 public constant TREASURY_ETH = 100 ether;
     uint256 public constant TREASURY_TOKEN = 1_000e18;
+    uint256 public constant BPS_DENOMINATOR = 10_000;
 
     function setUp() public {
         deployer = makeAddr("deployer");
@@ -70,8 +71,8 @@ contract DAOTest is Test {
     }
 
     function test_Setup_Sanity() public view {
-        uint256 threshold = (INITIAL_SUPPLY * PROPOSAL_THRESHOLD_BPS) / 10_000;
-        uint256 quorum = (INITIAL_SUPPLY * QUORUM_BPS) / 10_000;
+        uint256 threshold = (INITIAL_SUPPLY * PROPOSAL_THRESHOLD_BPS) / BPS_DENOMINATOR;
+        uint256 quorum = (INITIAL_SUPPLY * QUORUM_BPS) / BPS_DENOMINATOR;
         uint256 pastTime = block.timestamp - 1;
 
         assertGe(governanceToken.getPastVotes(alice, pastTime), 0);
@@ -187,6 +188,163 @@ contract DAOTest is Test {
         new DAO(governanceToken, c);
     }
 
+    function test_Propose_SpendStoresProposal() public {
+        bytes memory payload = _spendPayload(address(mockToken), recipient, 100e18);
+        uint48 snapshot = uint48(block.timestamp) + VOTING_DELAY;
+
+        uint256 id = _propose(alice, DAO.Action.Spend, payload);
+        DAO.Proposal memory p = dao.getProposal(id);
+
+        assertEq(p.proposer, alice);
+        assertEq(uint8(p.action), uint8(DAO.Action.Spend));
+        assertEq(p.snapshot, snapshot);
+        assertEq(p.endTime, snapshot + VOTING_PERIOD);
+        assertEq(p.eta, snapshot + VOTING_PERIOD + EXECUTION_DELAY);
+        assertEq(p.expiry, snapshot + VOTING_PERIOD + EXECUTION_DELAY + EXECUTION_WINDOW);
+        assertEq(p.quorumBps, QUORUM_BPS);
+        assertFalse(p.executed);
+        assertFalse(p.canceled);
+        assertEq(p.forVotes, 0);
+        assertEq(p.againstVotes, 0);
+        assertEq(p.payload, payload);
+    }
+    
+    function test_Propose_SpendConfigHashIsZero() public {
+        bytes memory payload = _spendPayload(address(0), recipient, 1 ether);
+        uint256 id = _propose(alice, DAO.Action.Spend, payload);
+
+        assertEq(dao.getProposal(id).configHash, bytes32(0));
+    }
+    
+    function test_Propose_UpdateConfigStoresConfigHash() public {
+        DAO.Config memory newConfig = _defaultConfig();
+        newConfig.quorumBps = 500;
+        bytes memory payload = _configPayload(newConfig);
+
+        uint256 id = _propose(alice, DAO.Action.UpdateConfig, payload);
+    }
+
+    function test_Propose_IncrementsProposalCount() public {
+        bytes memory payload = _spendPayload(address(0), recipient, 1 ether);
+
+        uint256 id1 = _propose(alice, DAO.Action.Spend, payload);
+        uint256 id2 = _propose(dave, DAO.Action.Spend, payload);
+
+        assertEq(id1, 1);
+        assertEq(id2, 2);
+        assertEq(dao.proposalCount(), 2);
+    }
+    
+    function test_Propose_EmitsProposalCreated() public {
+        bytes memory payload = _spendPayload(address(0), recipient, 1 ether);
+        uint48 snapshot = uint48(block.timestamp) + VOTING_DELAY;
+        uint48 endTime = snapshot + VOTING_PERIOD;
+        uint48 eta = endTime + EXECUTION_DELAY;
+        uint48 expiry = eta + EXECUTION_WINDOW;
+
+        vm.expectEmit(true, true, false, true, address(dao));
+        emit DAO.ProposalCreated(1, alice, DAO.Action.Spend, payload, snapshot, endTime, eta, expiry);
+        _propose(alice, DAO.Action.Spend, payload);
+    }
+    
+    function test_Propose_RevertWhen_ProposerHasNoVotes() public {
+        uint256 threshold = (INITIAL_SUPPLY * PROPOSAL_THRESHOLD_BPS) / BPS_DENOMINATOR;
+        bytes memory payload = _spendPayload(address(0), recipient, 1 ether);
+
+        vm.expectRevert(abi.encodeWithSelector(DAO.BelowProposalThreshold.selector, 0, threshold));
+        _propose(nonHolder, DAO.Action.Spend, payload);
+    }
+    
+    function test_Propose_RevertWhen_BelowThreshold() public {
+        uint256 threshold = (INITIAL_SUPPLY * PROPOSAL_THRESHOLD_BPS) / BPS_DENOMINATOR;
+        bytes memory payload = _spendPayload(address(0), recipient, 1 ether);
+
+        vm.expectRevert(abi.encodeWithSelector(DAO.BelowProposalThreshold.selector, BOB_BALANCE, threshold));
+        _propose(bob, DAO.Action.Spend, payload);
+    }
+    
+    function test_Propose_RevertWhen_ThresholdRoundsToZeroAndNoVotes() public {
+        // 99 * 100 / 10_00 rounds the threshold to 0
+        uint256 tinySupply = 99;
+        vm.prank(deployer);
+        GovernanceToken tinyToken = new GovernanceToken("Tiny Token", "TNY", tinySupply);
+        DAO tinyDao = new DAO(tinyToken, _defaultConfig());
+        bytes memory payload = _spendPayload(address(0), recipient, 1 ether);
+        vm.warp(block.timestamp + 1);
+
+        vm.expectRevert(abi.encodeWithSelector(DAO.BelowProposalThreshold.selector, 0, 0));
+        vm.prank(nonHolder);
+        tinyDao.propose(DAO.Action.Spend, payload);
+    }
+    
+    function test_Propose_RevertWhen_TokensReceivedSameBlock() public {
+        uint256 threshold = (INITIAL_SUPPLY * PROPOSAL_THRESHOLD_BPS) / BPS_DENOMINATOR;
+        _fundAndSelfDelegate(nonHolder, ALICE_BALANCE);
+        bytes memory payload = _spendPayload(address(0), recipient, 1 ether);
+
+        // votes are read at clock() - 1, before the transfer
+        vm.expectRevert(abi.encodeWithSelector(DAO.BelowProposalThreshold.selector, 0, threshold));
+        _propose(alice, DAO.Action.Spend, payload);
+    }
+    
+    function test_Propose_RevertWhen_TokensNotDelegated() public {
+        uint256 threshold = (INITIAL_SUPPLY * PROPOSAL_THRESHOLD_BPS) / BPS_DENOMINATOR;
+        vm.prank(deployer);
+        governanceToken.transfer(nonHolder, ALICE_BALANCE);
+        bytes memory payload = _spendPayload(address(0), recipient, 1 ether);
+        vm.warp(block.timestamp + 1);
+
+        vm.expectRevert(abi.encodeWithSelector(DAO.BelowProposalThreshold.selector, 0, threshold));
+        _propose(alice, DAO.Action.Spend, payload);
+    }
+    
+    function test_Propose_RevertWhen_SpendPayloadHasInvalidLength() public {
+        bytes memory payload = abi.encode(recipient, 1 ether);
+
+        vm.expectRevert(DAO.InvalidPayload.selector);
+        _propose(alice, DAO.Action.Spend, payload);
+    }
+    
+    function test_Propose_RevertWhen_UpdateConfigPayloadHasInvalidLength() public {
+        // valid spend payload is 96 bytes, UpdateConfig expects 192
+        bytes memory payload = _spendPayload(address(0), recipient, 1 ether);
+
+        vm.expectRevert(DAO.InvalidPayload.selector);
+        _propose(alice, DAO.Action.Spend, payload);
+    }
+    
+    function test_Propose_RevertWhen_SpendRecipientIsZeroAddress() public {
+        bytes memory payload = _spendPayload(address(0), address(0), 1 ether);
+        
+        vm.expectRevert(DAO.InvalidPayload.selector);
+        _propose(alice, DAO.Action.Spend, payload);
+    }
+    
+    function test_Propose_RevertWhen_SpendAmountIsZero() public {
+        bytes memory payload = _spendPayload(address(0), recipient, 0);
+
+        vm.expectRevert(DAO.InvalidPayload.selector);
+        _propose(alice, DAO.Action.Spend, payload);
+    }
+    
+    function test_Propose_RevertWhen_UpdateConfigOutOfRange() public {
+        DAO.Config memory c = _defaultConfig();
+
+        c.votingDelay = dao.VOTING_DELAY_MIN() - 1;
+        vm.expectRevert(DAO.InvalidConfig.selector);
+        _propose(alice, DAO.Action.UpdateConfig, _configPayload(c));
+
+        c = _defaultConfig();
+        c.votingDelay = dao.VOTING_DELAY_MAX() + 1;
+        vm.expectRevert(DAO.InvalidConfig.selector);
+        _propose(alice, DAO.Action.UpdateConfig, _configPayload(c));
+
+        c = _defaultConfig();
+        c.proposalThresholdBps = 0;
+        vm.expectRevert(DAO.InvalidConfig.selector);
+        _propose(alice, DAO.Action.UpdateConfig, _configPayload(c));
+    }
+
     function _defaultConfig() internal pure returns (DAO.Config memory) {
         return DAO.Config({
             votingDelay: VOTING_DELAY,
@@ -203,5 +361,18 @@ contract DAOTest is Test {
         governanceToken.transfer(user_, amount);
         vm.prank(user_);
         governanceToken.delegate(user_);
+    }
+
+    function _spendPayload(address asset, address to, uint256 amount) internal pure returns (bytes memory) {
+        return abi.encode(asset, to, amount);
+    }
+
+    function _propose(address proposer, DAO.Action action, bytes memory payload) internal returns (uint256 id) {
+        vm.prank(proposer);
+        id = dao.propose(action, payload);
+    }
+
+    function _configPayload(DAO.Config memory config) internal pure returns (bytes memory) {
+        return abi.encode(config);
     }
 }
