@@ -697,6 +697,96 @@ contract DAOTest is Test {
         assertEq(proposal.againstVotes, total - expectedFor);
     }
 
+    function test_Cancel_ByProposerWhilePending() public {
+        uint256 id = _proposeSpend(alice);
+
+        vm.prank(alice);
+        dao.cancel(id);
+
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Canceled));
+        assertTrue(dao.getProposal(id).canceled);
+    }
+
+    function test_Cancel_SucceedsAtSnapshot() public {
+        uint256 id = _proposeSpend(alice);
+        vm.warp(dao.getProposal(id).snapshot);
+
+        vm.prank(alice);
+        dao.cancel(id);
+
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Canceled));
+    }
+
+    function test_Cancel_EmitsProposalCanceled() public {
+        uint256 id = _proposeSpend(alice);
+
+        vm.expectEmit(true, false, false, true, address(dao));
+        emit DAO.ProposalCanceled(id);
+        vm.prank(alice);
+        dao.cancel(id);
+    }
+
+    function test_Cancel_RevertWhen_NotProposer() public {
+        uint256 id = _proposeSpend(alice);
+
+        vm.expectRevert(DAO.NotProposer.selector);
+        vm.prank(dave);
+        dao.cancel(id);
+    }
+
+    function test_Cancel_RevertWhen_Active() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+
+        vm.expectRevert(DAO.ProposalNotPending.selector);
+        vm.prank(alice);
+        dao.cancel(id);
+    }
+
+    function test_Cancel_RevertWhen_Defeated() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToQueued(id);
+
+        vm.expectRevert(DAO.ProposalNotPending.selector);
+        vm.prank(alice);
+        dao.cancel(id);
+    }
+
+    function test_Cancel_RevertWhen_Queued() public {
+        uint256 id = _proposeSpend(alice);
+        vm.prank(alice);
+        _warpToQueued(id);
+
+        vm.expectRevert(DAO.ProposalNotPending.selector);
+        vm.prank(alice);
+        dao.cancel(id);
+    }
+
+    function test_Cancel_RevertWhen_AlreadyCanceled() public {
+        uint256 id = _proposeSpend(alice);
+        vm.prank(alice);
+        dao.cancel(id);
+
+        vm.expectRevert(DAO.ProposalNotPending.selector);
+        vm.prank(alice);
+        dao.cancel(id);
+    }
+
+    function test_Cancel_RevertWhen_UnknownId() public {
+        vm.expectRevert(abi.encodeWithSelector(DAO.ProposalNotFound.selector, 1));
+        vm.prank(alice);
+        dao.cancel(1);
+    }
+
+    function test_Cancel_RevertWhen_NotProposerAndActive() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+
+        vm.expectRevert(DAO.ProposalNotPending.selector);
+        vm.prank(dave);
+        dao.cancel(id);
+    }
+
     function _defaultConfig() internal pure returns (DAO.Config memory) {
         return DAO.Config({
             votingDelay: VOTING_DELAY,
