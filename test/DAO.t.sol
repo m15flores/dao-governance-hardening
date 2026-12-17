@@ -521,6 +521,182 @@ contract DAOTest is Test {
         assertEq(uint8(dao.state(id)), uint8(expected));
     }
 
+    function test_CastVote_SucceedsAtEndTime() public {
+        uint256 id = _proposeSpend(alice);
+        vm.warp(dao.getProposal(id).endTime);
+
+        _vote(alice, id, true);
+
+        assertEq(dao.getProposal(id).forVotes, ALICE_BALANCE);
+    }
+
+    function test_CastVote_UsesSnapshotWeightAndIgnoresLaterTransfers() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+
+        vm.prank(alice);
+        governanceToken.transfer(recipient, ALICE_BALANCE);
+        vm.prank(recipient);
+        governanceToken.delegate(recipient);
+        vm.prank(bob);
+        governanceToken.delegate(carol);
+
+        _vote(alice, id, true);
+        _vote(carol, id, false);
+
+        DAO.Proposal memory proposal = dao.getProposal(id);
+        assertEq(proposal.forVotes, ALICE_BALANCE);
+        assertEq(proposal.againstVotes, CAROL_BALANCE);
+
+        vm.expectRevert(DAO.NoVotingPower.selector);
+        vm.prank(recipient);
+        dao.castVote(id, true);
+    }
+
+    function test_CastVote_IncrementsForVotes() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+
+        _vote(alice, id, true);
+
+        DAO.Proposal memory proposal = dao.getProposal(id);
+        assertEq(proposal.forVotes, ALICE_BALANCE);
+        assertEq(proposal.againstVotes, 0);
+    }
+
+    function test_CastVote_IncrementsAgainstVotes() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+
+        _vote(dave, id, false);
+
+        DAO.Proposal memory proposal = dao.getProposal(id);
+        assertEq(proposal.forVotes, 0);
+        assertEq(proposal.againstVotes, DAVE_BALANCE);
+    }
+
+    function test_CastVote_SetsHasVoted() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+        assertFalse(dao.hasVoted(id, alice));
+
+        _vote(alice, id, false);
+
+        assertTrue(dao.hasVoted(id, alice));
+        assertFalse(dao.hasVoted(id, bob));
+    }
+
+    function test_CastVote_EmitsVoteCast() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+
+        vm.expectEmit(true, true, false, true, address(dao));
+        emit DAO.VoteCast(id, bob, false, BOB_BALANCE);
+        _vote(bob, id, false);
+    }
+
+    function test_CastVote_RevertWhen_UnknownId() public {
+        vm.expectRevert(abi.encodeWithSelector(DAO.ProposalNotFound.selector, 1));
+        vm.prank(alice);
+        dao.castVote(1, true);
+    }
+
+    function test_CastVote_RevertWhen_Pending() public {
+        uint256 id = _proposeSpend(alice);
+
+        vm.expectRevert(DAO.VotingNotStarted.selector);
+        vm.prank(alice);
+        dao.castVote(1, true);
+    }
+
+    function test_CastVote_RevertWhen_AtSnapshot() public {
+        uint256 id = _proposeSpend(alice);
+        vm.warp(dao.getProposal(id).snapshot);
+
+        vm.expectRevert(DAO.VotingNotStarted.selector);
+        vm.prank(alice);
+        dao.castVote(1, true);
+    }
+
+    function test_CastVote_RevertWhen_AfterEndTime() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToQueued(id);
+
+        vm.expectRevert(DAO.VotingClosed.selector);
+        vm.prank(alice);
+        dao.castVote(1, true);
+    }
+
+    function test_CastVote_RevertWhen_Canceled() public {
+        uint256 id = _proposeSpend(alice);
+        vm.prank(alice);
+        dao.cancel(id);
+        _warpToActivate(id);
+
+        vm.expectRevert(DAO.VotingClosed.selector);
+        vm.prank(alice);
+        dao.castVote(1, true);
+    }
+
+    function test_CastVote_RevertWhen_AlreadyVoted() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+        _vote(alice, id, true);
+
+        vm.expectRevert(DAO.AlreadyVoted.selector);
+        vm.prank(alice);
+        dao.castVote(1, true);
+    }
+
+    function test_CastVote_RevertWhen_NoVotingPower() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+
+        vm.expectRevert(DAO.NoVotingPower.selector);
+        vm.prank(nonHolder);
+        dao.castVote(1, true);
+
+        // deployer holds tokens but never delegated
+        vm.expectRevert(DAO.NoVotingPower.selector);
+        vm.prank(deployer);
+        dao.castVote(1, true);
+    }
+
+    function test_CastVote_RevertWhen_TransferredTokensCannotVoteTwice() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+        _vote(alice, id, true);
+
+        vm.prank(alice);
+        governanceToken.transfer(recipient, ALICE_BALANCE);
+        vm.prank(recipient);
+        governanceToken.delegate(recipient);
+
+        vm.expectRevert(DAO.NoVotingPower.selector);
+        vm.prank(recipient);
+        dao.castVote(id, true);
+
+        assertEq(dao.getProposal(id).forVotes, ALICE_BALANCE);
+    }
+
+    function testFuzz_CastVote_MatchesWeights(bool aliceFor, bool bobFor, bool carolFor, bool daveFor) public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+
+        _vote(alice, id, aliceFor);
+        _vote(bob, id, bobFor);
+        _vote(carol, id, carolFor);
+        _vote(dave, id, daveFor);
+
+        uint256 expectedFor = (aliceFor ? ALICE_BALANCE : 0) + (bobFor ? BOB_BALANCE : 0)
+            + (carolFor ? CAROL_BALANCE : 0) + (daveFor ? DAVE_BALANCE : 0);
+        uint256 total = ALICE_BALANCE + BOB_BALANCE + CAROL_BALANCE + DAVE_BALANCE;
+
+        DAO.Proposal memory proposal = dao.getProposal(id);
+        assertEq(proposal.forVotes, expectedFor);
+        assertEq(proposal.againstVotes, total - expectedFor);
+    }
+
     function _defaultConfig() internal pure returns (DAO.Config memory) {
         return DAO.Config({
             votingDelay: VOTING_DELAY,
