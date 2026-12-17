@@ -278,7 +278,7 @@ contract DAOTest is Test {
     }
 
     function test_Propose_RevertWhen_ThresholdRoundsToZeroAndNoVotes() public {
-        // 99 * 100 / 10_00 rounds the threshold to 0
+        // 99 * 100 / 10_000 rounds the threshold to 0
         uint256 tinySupply = 99;
         vm.prank(deployer);
         GovernanceToken tinyToken = new GovernanceToken("Tiny Token", "TNY", tinySupply);
@@ -377,6 +377,150 @@ contract DAOTest is Test {
         assertEq(p.againstVotes, 0);
     }
 
+    function test_State_PendingAtSnapshot() public {
+        uint256 id = _proposeSpend(alice);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Pending));
+
+        vm.warp(dao.getProposal(id).snapshot);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Pending));
+    }
+
+    function test_State_ActiveFromSnapshotPlusOneToEndTime() public {
+        uint256 id = _proposeSpend(alice);
+        DAO.Proposal memory proposal = dao.getProposal(id);
+
+        vm.warp(proposal.snapshot + 1);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Active));
+
+        vm.warp(proposal.endTime);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Active));
+    }
+
+    function test_State_QueuedFromEndTimePlusOneToEtaMinusOne() public {
+        uint256 id = _proposeSpend(alice);
+        _passProposal(id);
+        DAO.Proposal memory proposal = dao.getProposal(id);
+
+        vm.warp(proposal.endTime + 1);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Queued));
+
+        vm.warp(proposal.eta - 1);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Queued));
+    }
+
+    function test_State_ExecutableFromEtaToExpiry() public {
+        uint256 id = _proposeSpend(alice);
+        _passProposal(id);
+        DAO.Proposal memory proposal = dao.getProposal(id);
+
+        vm.warp(proposal.eta);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Executable));
+
+        vm.warp(proposal.expiry);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Executable));
+    }
+
+    function test_State_ExpiredAfterExpiry() public {
+        uint256 id = _proposeSpend(alice);
+        _passProposal(id);
+
+        _warpToExpiry(id);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Expired));
+    }
+
+    function test_State_DefeatedWhenMoreAgainst() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+        _vote(alice, id, true);
+        _vote(dave, id, false);
+        _vote(bob, id, false);
+
+        _warpToQueued(id);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Defeated));
+    }
+
+    function test_State_DefeqtedWhenQuorumNotMet() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+        _vote(bob, id, true);
+
+        _warpToQueued(id);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Defeated));
+    }
+
+    function test_State_DefeatedOnTieWithQuorum() public {
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+        _vote(alice, id, true);
+        _vote(dave, id, false);
+
+        _warpToQueued(id);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Defeated));
+    }
+
+    function test_State_QuorumCountsAgainstVotesSucceeds() public {
+        address erin = makeAddr("erin");
+        address frank = makeAddr("frank");
+        uint256 quorum = (INITIAL_SUPPLY * QUORUM_BPS) / BPS_DENOMINATOR;
+        _fundAndSelfDelegate(erin, 30_000e18);
+        _fundAndSelfDelegate(frank, 15_000e18);
+
+        uint256 id = _proposeSpend(alice);
+        _warpToActivate(id);
+        _vote(erin, id, true);
+        _vote(frank, id, false);
+
+        DAO.Proposal memory proposal = dao.getProposal(id);
+        assertLt(proposal.forVotes, quorum);
+        assertGe(proposal.forVotes + proposal.againstVotes, quorum);
+
+        _warpToQueued(id);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Queued));
+    }
+
+    function test_State_CanceledPersistsAfterExpiry() public {
+        uint256 id = _proposeSpend(alice);
+        vm.prank(alice);
+        dao.cancel(id);
+
+        _warpToExpiry(id);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Canceled));
+    }
+
+    function test_State_ExecutedPersistsAfterExpiry() public {
+        uint256 id = _proposeSpend(alice);
+        _passProposal(id);
+        _warpToExecutable(id);
+        dao.execute(id);
+
+        _warpToExpiry(id);
+        assertEq(uint8(dao.state(id)), uint8(DAO.ProposalState.Executed));
+    }
+
+    function test_State_RevertWhen_UnknownId() public {
+        vm.expectRevert(abi.encodeWithSelector(DAO.ProposalNotFound.selector, 1));
+        dao.state(1);
+    }
+
+    function testFuzz_State_MatchesTimeline(uint48 time) public {
+        uint48 createdAt = uint48(vm.getBlockTimestamp());
+        uint256 id = _proposeSpend(alice);
+        _passProposal(id);
+        DAO.Proposal memory proposal = dao.getProposal(id);
+
+        time = uint48(bound(time, createdAt, proposal.expiry + 30 days));
+        vm.warp(time);
+
+        DAO.ProposalState expected;
+        if (time <= proposal.snapshot) expected = DAO.ProposalState.Pending;
+        else if (time <= proposal.endTime) expected = DAO.ProposalState.Active;
+        else if (time <= proposal.eta) expected = DAO.ProposalState.Queued;
+        else if (time <= proposal.expiry) expected = DAO.ProposalState.Executable;
+        else expected = DAO.ProposalState.Expired;
+
+        assertEq(uint8(dao.state(id)), uint8(expected));
+    }
+
     function _defaultConfig() internal pure returns (DAO.Config memory) {
         return DAO.Config({
             votingDelay: VOTING_DELAY,
@@ -406,5 +550,38 @@ contract DAOTest is Test {
 
     function _configPayload(DAO.Config memory config) internal pure returns (bytes memory) {
         return abi.encode(config);
+    }
+
+    function _proposeSpend(address proposer) internal returns (uint256) {
+        bytes memory payload = _spendPayload(address(0), recipient, 1 ether);
+        return _propose(proposer, DAO.Action.Spend, payload);
+    }
+
+    function _vote(address voter, uint256 id, bool support) internal {
+        vm.prank(voter);
+        dao.castVote(id, support);
+    }
+
+    // Voting opens after snapshot
+    function _warpToActivate(uint256 id) internal {
+        vm.warp(dao.getProposal(id).snapshot + 1);
+    }
+
+    // Queued only if the proposal succeeded
+    function _warpToQueued(uint256 id) internal {
+        vm.warp(dao.getProposal(id).endTime + 1);
+    }
+
+    function _warpToExecutable(uint256 id) internal {
+        vm.warp(dao.getProposal(id).eta);
+    }
+
+    function _warpToExpiry(uint256 id) internal {
+        vm.warp(dao.getProposal(id).expiry + 1);
+    }
+
+    function _passProposal(uint256 id) internal {
+        _warpToActivate(id);
+        _vote(alice, id, true);
     }
 }
